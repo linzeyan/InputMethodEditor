@@ -35,7 +35,17 @@ Windows 10／11 x64。在 ARM64 版 Windows 上只能用於 x64／x86 程式。
 
 ## 安裝
 
-執行 `InputMethodEditor.msi`，在 UAC 視窗按「是」。它會裝到
+用 [Scoop](https://scoop.sh)：
+
+```powershell
+scoop bucket add linzeyan https://github.com/linzeyan/homebrew-tools
+scoop install linzeyan/inputmethodeditor
+```
+
+輸入法會自己更新，這會繞過 Scoop。用 Scoop 安裝的話，到「設定 → 關於」關掉自動檢查更新，改用
+`scoop update inputmethodeditor` 升級。
+
+或手動執行 `InputMethodEditor.msi`，在 UAC 視窗按「是」。它會裝到
 `C:\Program Files\InputMethodEditor`，並把輸入法加到你的語言清單；
 已開啟的程式要重新開啟才能使用。安裝需要系統管理員權限。
 
