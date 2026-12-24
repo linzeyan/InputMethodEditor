@@ -7,6 +7,8 @@
 pub(crate) mod key_event;
 pub(crate) mod pinyin;
 pub(crate) mod shuangpin;
+#[cfg(test)]
+mod stress;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -1083,6 +1085,7 @@ impl Engine {
         dur: Duration,
     ) -> Result<(), scoped_error::Error> {
         expect_error("Failed to show message", || {
+            self.hide_message();
             let hwnd = ui.popup_parent()?;
             let notification = Notification::new(hwnd, ui.thread_mgr())?;
             notification.set_model(NotificationModel {

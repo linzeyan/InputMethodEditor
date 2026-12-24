@@ -60,6 +60,7 @@
 //! `chewing-cli` can be used to compile the dictionary files.
 
 mod bare;
+mod blob;
 pub mod conversion;
 pub mod dictionary;
 pub mod editor;

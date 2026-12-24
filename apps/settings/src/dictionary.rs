@@ -7,7 +7,7 @@
 //! then, rather than writing back the list as it was loaded.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::ops::Not;
@@ -44,7 +44,7 @@ fn dict_dir() -> Result<PathBuf> {
         .context("no folder for the user dictionary")
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Entry {
     word: String,
     bopomofo: String,
@@ -91,25 +91,34 @@ fn merge(mut disk: Vec<Entry>, loaded: &[Entry], edited: &[Entry]) -> (Vec<Entry
         .collect();
     let removed_keys: HashSet<_> = removed.iter().map(Entry::key).collect();
     disk.retain(|entry| !removed_keys.contains(&entry.key()));
-    for entry in edited.iter().filter(|entry| !loaded.contains(entry)) {
-        match disk.iter_mut().find(|d| d.key() == entry.key()) {
-            Some(d) => d.boost = entry.boost,
-            None => disk.push(entry.clone()),
+    let loaded: HashSet<_> = loaded.iter().collect();
+    let changed = edited.iter().filter(|entry| !loaded.contains(entry));
+    add(&mut disk, changed.cloned(), |_, edited| edited);
+    (disk, removed)
+}
+
+/// Adds `new` to `entries`, a word already there taking the preference
+/// `boost` makes of the two.
+fn add(entries: &mut Vec<Entry>, new: impl Iterator<Item = Entry>, boost: fn(i8, i8) -> i8) {
+    let key = |entry: &Entry| (entry.word.clone(), entry.bopomofo.clone());
+    let mut places = HashMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        places.entry(key(entry)).or_insert(i);
+    }
+    for entry in new {
+        let place = *places.entry(key(&entry)).or_insert(entries.len());
+        match entries.get_mut(place) {
+            Some(there) => there.boost = boost(there.boost, entry.boost),
+            None => entries.push(entry),
         }
     }
-    (disk, removed)
 }
 
 /// Adds the words `imported` has that `entries` lacks. A word in both keeps
 /// the higher preference: then importing each computer's export on the
 /// other leaves both with the same dictionary.
 fn union(mut entries: Vec<Entry>, imported: Vec<Entry>) -> Vec<Entry> {
-    for entry in imported {
-        match entries.iter_mut().find(|e| e.key() == entry.key()) {
-            Some(e) => e.boost = e.boost.max(entry.boost),
-            None => entries.push(entry),
-        }
-    }
+    add(&mut entries, imported.into_iter(), i8::max);
     entries
 }
 
@@ -586,5 +595,54 @@ mod tests {
         // The word editor's 注音 field maps each key as it is typed.
         assert_eq!(map_bopomofo("su3"), "ㄋㄧˇ");
         assert_eq!(map_bopomofo("ㄋㄧˇ cl3"), "ㄋㄧˇ ㄏㄠˇ");
+    }
+
+    #[test]
+    #[ignore = "stress run: docs/perf.md"]
+    fn stress_large_dictionaries() {
+        let dir = std::env::temp_dir().join("ime-settings-stress");
+        fs::create_dir_all(&dir).unwrap();
+        let readings = ["ㄘㄜˋ", "ㄕˋ", "ㄏㄠˇ", "ㄗˋ", "ㄘˊ", "ㄧ"];
+        let words = |from: u32, count: u32| -> Vec<Entry> {
+            (from..from + count)
+                .map(|i| {
+                    let word = [i % 199, i / 199 % 199, i / 39601]
+                        .map(|c| char::from_u32(0x4e00 + c).unwrap());
+                    let bopomofo = [i % 6, i / 6 % 6, i / 36 % 6].map(|r| readings[r as usize]);
+                    entry(&String::from_iter(word), &bopomofo.join(" "), 10)
+                })
+                .collect()
+        };
+        for count in [1_000, 10_000, 50_000] {
+            let time = |case: &str, start: std::time::Instant| {
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                println!("PERF {{\"case\":\"{case}\",\"words\":{count},\"ms\":{ms:.1}}}");
+            };
+            let now = std::time::Instant::now;
+            let path = dir.join("words.csv");
+            let mine = words(0, count);
+            let start = now();
+            export_entries(&path, &mine).unwrap();
+            time("export", start);
+            let start = now();
+            let loaded = read_entries(&path).unwrap();
+            time("load", start);
+            export_entries(&path, &words(count / 2, count)).unwrap();
+            let start = now();
+            let imported = import_entries(&path, loaded.clone()).unwrap();
+            time("import", start);
+            let start = now();
+            let checked: Vec<_> = imported
+                .into_iter()
+                .map(|entry| entry.checked().unwrap())
+                .collect();
+            time("check", start);
+            let start = now();
+            let (merged, removed) = merge(loaded.clone(), &loaded, &checked);
+            time("merge", start);
+            assert_eq!(merged.len() as u32, count + count / 2);
+            assert!(removed.is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }

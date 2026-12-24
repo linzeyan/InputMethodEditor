@@ -3,9 +3,9 @@
 //! The auto user vocabulary list stores new words learned from user interactions
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     fs::File,
-    io::{BufRead, BufReader, Write},
+    io::{Read, Write},
     path::Path,
     sync::{Arc, RwLock},
 };
@@ -37,6 +37,8 @@ struct HistoryDictInner {
     /// prev_wid -> (total, last_gen)
     bigram_totals: BTreeMap<WordId, (f64, u64)>,
     choices: BTreeMap<SyllableVec, Choice>,
+    /// Holds something the file does not.
+    changed: bool,
 }
 
 /// What the user picked from the candidates for a reading. Counted apart
@@ -87,6 +89,7 @@ impl HistoryDict {
                 unigram_total_last_gen: 0,
                 bigram_totals: BTreeMap::new(),
                 choices: BTreeMap::new(),
+                changed: false,
             })),
         }
     }
@@ -107,18 +110,18 @@ impl HistoryDict {
         string_table: StringTable,
     ) -> Result<HistoryDict, HistoryDictError> {
         expect_error("Failed to open user history dictionary", || {
-            let file = File::open(path)?;
-            let reader = BufReader::new(file);
-            Ok(HistoryDict::from_reader(reader, string_table)?)
+            Ok(HistoryDict::from_reader(File::open(path)?, string_table)?)
         })
     }
     /// Reads history dict from the IO stream
-    pub fn from_reader<R: BufRead>(
-        reader: R,
+    pub fn from_reader<R: Read>(
+        mut reader: R,
         string_table: StringTable,
     ) -> Result<HistoryDict, HistoryDictError> {
         expect_error("Failed to parse history dict", || {
-            let mut decoder = BareDecoder::new(reader);
+            let mut data = vec![];
+            reader.read_to_end(&mut data)?;
+            let mut decoder = BareDecoder::new(data.as_slice());
 
             // Read file magic
             let magic = decoder.read_data_exact(4)?;
@@ -166,12 +169,12 @@ impl HistoryDict {
             }
 
             let word_count = decoder.read_uint()? as u32;
-            let mut file_wid_map = BTreeMap::new();
-            for file_wid in 0..word_count {
+            // Indexed by the id the file gives the word
+            let mut wids = vec![];
+            for _ in 0..word_count {
                 let raw_word = decoder.read_data()?;
                 let word = str::from_utf8(&raw_word)?;
-                let wid = string_table.intern(word);
-                file_wid_map.insert(file_wid, wid);
+                wids.push(string_table.intern(word));
             }
 
             let uni_count = decoder.read_uint()?;
@@ -193,7 +196,7 @@ impl HistoryDict {
                 let file_wid = decoder.read_u32()?;
                 let count = decoder.read_f32()?;
                 let last_gen = decoder.read_u64()?;
-                if let Some(&wid) = file_wid_map.get(&file_wid) {
+                if let Some(&wid) = wids.get(file_wid as usize) {
                     unigrams.entry(syllables).or_insert(vec![]).push(UniEntry {
                         wid,
                         count,
@@ -203,19 +206,22 @@ impl HistoryDict {
             }
 
             let bi_count = decoder.read_uint()?;
-            let mut bigrams = BTreeMap::new();
+            // Collected before the map is built: built from a list, nearly in
+            // order as it was written, it takes a fraction of the time.
+            let mut bigrams = vec![];
             for _ in 0..bi_count {
                 let file_prev_wid = decoder.read_u32()?;
                 let file_wid = decoder.read_u32()?;
                 let count = decoder.read_f32()?;
                 let last_gen = decoder.read_u64()?;
                 if let (Some(&prev_wid), Some(&wid)) = (
-                    file_wid_map.get(&file_prev_wid),
-                    file_wid_map.get(&file_wid),
+                    wids.get(file_prev_wid as usize),
+                    wids.get(file_wid as usize),
                 ) {
-                    bigrams.insert((prev_wid, wid), BiEntry { count, last_gen });
+                    bigrams.push(((prev_wid, wid), BiEntry { count, last_gen }));
                 };
             }
+            let bigrams: BTreeMap<_, _> = bigrams.into_iter().collect();
 
             let mut bigram_totals = BTreeMap::new();
             for ((prev_wid, _), e) in &bigrams {
@@ -236,6 +242,7 @@ impl HistoryDict {
                     unigram_total_last_gen,
                     bigram_totals,
                     choices,
+                    changed: false,
                 })),
             })
         })
@@ -283,45 +290,31 @@ impl HistoryDict {
 
             let g = lock.generation;
             let h = lock.half_life;
+            let kept =
+                |count, last_gen| effective_count(count, g, last_gen, h) >= Self::PRUNE_EPS;
 
-            // Prepare words section and file_wid mapping
-            let mut wid_file_map = BTreeMap::new();
+            // Prepare words section, with each kept entry and the ids the
+            // file gives its words
+            let mut file_wids = HashMap::new();
             let mut words = vec![];
-            let mut uni_count = 0;
-            for (_, entries) in &lock.unigrams {
+            let mut file_wid = |wid: WordId| {
+                *file_wids.entry(wid).or_insert_with(|| {
+                    words.push(lock.string_table.get_text(wid).expect("Corrupted state"));
+                    words.len() as u32 - 1
+                })
+            };
+            let mut unigrams = vec![];
+            for (syllables, entries) in &lock.unigrams {
                 for entry in entries {
-                    if effective_count(entry.count, g, entry.last_gen, h) < Self::PRUNE_EPS {
-                        continue;
-                    }
-                    uni_count += 1;
-                    let e = wid_file_map.entry(entry.wid);
-                    if matches!(e, Entry::Vacant(_)) {
-                        if let Some(word) = lock.string_table.get_text(entry.wid) {
-                            e.insert_entry(words.len() as u32);
-                            words.push(word);
-                        };
+                    if kept(entry.count, entry.last_gen) {
+                        unigrams.push((syllables, file_wid(entry.wid), entry));
                     }
                 }
             }
-            let mut bi_count = 0;
-            for ((prev_wid, wid), entry) in &lock.bigrams {
-                if effective_count(entry.count, g, entry.last_gen, h) < Self::PRUNE_EPS {
-                    continue;
-                }
-                bi_count += 1;
-                let e = wid_file_map.entry(*prev_wid);
-                if matches!(e, Entry::Vacant(_)) {
-                    if let Some(prev_word) = lock.string_table.get_text(*prev_wid) {
-                        e.insert_entry(words.len() as u32);
-                        words.push(prev_word);
-                    };
-                }
-                let e = wid_file_map.entry(*wid);
-                if matches!(e, Entry::Vacant(_)) {
-                    if let Some(word) = lock.string_table.get_text(*wid) {
-                        e.insert_entry(words.len() as u32);
-                        words.push(word);
-                    };
+            let mut bigrams = vec![];
+            for (&(prev_wid, wid), entry) in &lock.bigrams {
+                if kept(entry.count, entry.last_gen) {
+                    bigrams.push((file_wid(prev_wid), file_wid(wid), entry));
                 }
             }
 
@@ -332,38 +325,35 @@ impl HistoryDict {
             }
 
             // Write unigrams
-            encoder.write_uint(uni_count)?;
-            for (syllables, entries) in &lock.unigrams {
-                for entry in entries {
-                    if effective_count(entry.count, g, entry.last_gen, h) < Self::PRUNE_EPS {
-                        continue;
-                    }
-                    encoder.write_uint(syllables.len() as u64)?;
-                    for syl in syllables {
-                        encoder.write_u16(syl.to_u16())?;
-                    }
-                    let file_wid = wid_file_map.get(&entry.wid).expect("Corrupted state");
-                    encoder.write_u32(*file_wid)?;
-                    encoder.write_f32(entry.count)?;
-                    encoder.write_u64(entry.last_gen)?;
+            encoder.write_uint(unigrams.len() as u64)?;
+            for (syllables, file_wid, entry) in unigrams {
+                encoder.write_uint(syllables.len() as u64)?;
+                for syl in syllables {
+                    encoder.write_u16(syl.to_u16())?;
                 }
+                encoder.write_u32(file_wid)?;
+                encoder.write_f32(entry.count)?;
+                encoder.write_u64(entry.last_gen)?;
             }
 
             // Write bigrams
-            encoder.write_uint(bi_count)?;
-            for ((prev_wid, wid), entry) in &lock.bigrams {
-                if effective_count(entry.count, g, entry.last_gen, h) < Self::PRUNE_EPS {
-                    continue;
-                }
-                let file_prev_wid = wid_file_map.get(prev_wid).expect("Corrupted state");
-                let file_wid = wid_file_map.get(wid).expect("Corrupted state");
-                encoder.write_u32(*file_prev_wid)?;
-                encoder.write_u32(*file_wid)?;
+            encoder.write_uint(bigrams.len() as u64)?;
+            for (file_prev_wid, file_wid, entry) in bigrams {
+                encoder.write_u32(file_prev_wid)?;
+                encoder.write_u32(file_wid)?;
                 encoder.write_f32(entry.count)?;
                 encoder.write_u64(entry.last_gen)?;
             }
             Ok(())
         })
+    }
+    pub(crate) fn is_changed(&self) -> bool {
+        let lock = self.inner.read();
+        lock.expect("Unable to acquire HistoryDict reader lock").changed
+    }
+    pub(crate) fn set_unchanged(&self) {
+        let lock = self.inner.write();
+        lock.expect("Unable to acquire HistoryDict writer lock").changed = false;
     }
     pub(crate) fn new_gen(&self) -> u64 {
         let mut lock = self
@@ -379,6 +369,7 @@ impl HistoryDict {
             .write()
             .expect("Unable to acquire HistoryDict writer lock");
         let wid = lock.string_table.intern(word);
+        lock.changed = true;
         let h = lock.half_life;
 
         let uni_t = lock.unigram_total;
@@ -407,6 +398,7 @@ impl HistoryDict {
             .expect("Unable to acquire HistoryDict writer lock");
         let prev_wid = lock.string_table.intern(prev);
         let wid = lock.string_table.intern(word);
+        lock.changed = true;
         let h = lock.half_life;
 
         match lock.bigrams.entry((prev_wid, wid)) {
@@ -440,6 +432,7 @@ impl HistoryDict {
             .write()
             .expect("Unable to acquire HistoryDict writer lock");
         let wid = lock.string_table.intern(word);
+        lock.changed = true;
         let choice = lock.choices.entry(syllables.into()).or_default();
         if choice.preferred == Some(wid) {
             return;
@@ -484,6 +477,7 @@ impl HistoryDict {
             .write()
             .expect("Unable to acquire UserDict writer lock");
         let wid = lock.string_table.intern(word);
+        lock.changed = true;
         if let Some(choice) = lock.choices.get_mut(syllables) {
             if choice.preferred == Some(wid) {
                 choice.preferred = None;

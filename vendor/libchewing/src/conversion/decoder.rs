@@ -60,10 +60,7 @@ impl Decoder {
         // Preferred words come first among the words of their span, and no
         // further: a phrase still beats the preferred characters in it.
         for es in lattice.edges.iter_mut() {
-            let costs: Vec<f64> = es
-                .iter()
-                .map(|e| self.cost_fun(&Candidate::None, &e.cand))
-                .collect();
+            let costs = Words::new(es.iter().map(|e| &e.cand)).costs_after(self, &Candidate::None);
             let mut ends: Vec<u8> = es.iter().map(|e| e.end).collect();
             ends.sort_unstable();
             ends.dedup();
@@ -85,15 +82,11 @@ impl Decoder {
             if es.len() <= KEEP_PER_SPAN {
                 continue;
             }
+            let costs = Words::new(es.iter().map(|e| &e.cand)).costs_after(self, &Candidate::None);
             let mut ranked: Vec<_> = es
                 .iter()
-                .map(|e| {
-                    (
-                        e.end,
-                        OrderedF64(self.cost_fun(&Candidate::None, &e.cand) - e.bonus),
-                        e.clone(),
-                    )
-                })
+                .zip(costs)
+                .map(|(e, cost)| (e.end, OrderedF64(cost - e.bonus), e.clone()))
                 .collect();
             // group by span end, cheapest-first within each span
             ranked.sort_unstable_by_key(|&(end, cost, _)| (end, cost));
@@ -104,7 +97,14 @@ impl Decoder {
             }
         }
 
-        let paths = find_k_paths(n, &lattice, |w1, w2| self.cost_fun(w1, w2));
+        let words: Vec<Words<'_>> = lattice
+            .edges
+            .iter()
+            .map(|es| Words::new(es.iter().map(|e| &e.cand)))
+            .collect();
+        let paths = find_k_paths(n, &lattice, |prev, start| {
+            words[start].costs_after(self, prev)
+        });
 
         debug_assert!(!paths.is_empty());
         paths
@@ -115,10 +115,7 @@ impl Decoder {
     ///
     /// Candidates sorted from most likely to least likely.
     pub fn rank(&self, candidates: Vec<Candidate>) -> Vec<Candidate> {
-        let costs: Vec<f64> = candidates
-            .iter()
-            .map(|c| self.cost_fun(&Candidate::None, c))
-            .collect();
+        let costs = Words::new(candidates.iter()).costs_after(self, &Candidate::None);
         let bonus = preferred_bonus(candidates.iter().map(is_preferred).zip(costs.iter().copied()));
         let mut ranked: Vec<_> = candidates
             .iter()
@@ -131,7 +128,9 @@ impl Decoder {
         ranked.sort_by_key(|&(cost, _)| cost);
         ranked.into_iter().map(|(_, w)| w.clone()).collect()
     }
-    fn cost_fun(&self, w1: &Candidate, w2: &Candidate) -> f64 {
+    /// The cost of `w2` after `w1`, whose bigram the language model has at
+    /// `lm_bigram`.
+    fn cost_fun(&self, w1: &Candidate, w2: &Candidate, lm_bigram: f64) -> f64 {
         let (wid1, wid2) = match (w1, w2) {
             (Candidate::Word { wid: a, .. }, Candidate::Word { wid: b, .. }) => (*a, *b),
             (Candidate::Word { wid: b, .. }, _) | (_, Candidate::Word { wid: b, .. }) => {
@@ -164,7 +163,7 @@ impl Decoder {
         );
         let p_bi = log10_sum_exp(
             LOG10_LAMBDA_BASE_BIGRAM
-                + self.lm.bigram(wid1, wid2)
+                + lm_bigram
                 + if after_word { 0.0 } else { read_as },
             LOG10_LAMBDA_HIST_BIGRAM + self.hist.bigram(wid1, wid2),
         );
@@ -175,6 +174,65 @@ impl Decoder {
         let cost = -mixed;
         let manual_gain = user_pref.unwrap_or(0) as f64 / 100.0;
         cost - MANUAL_BOOST_FACTOR * manual_gain
+    }
+}
+
+/// Words that can stand at one place, to weigh after each word that can come
+/// before them. The bigrams of a word are one list, decoded from its start:
+/// looking all of these up in one pass costs what looking up one does.
+struct Words<'a> {
+    cands: Vec<&'a Candidate>,
+    /// The place in `cands` of each of `wids`.
+    places: Vec<usize>,
+    /// The ids of the words, in ascending order.
+    wids: Vec<WordId>,
+}
+
+impl<'a> Words<'a> {
+    fn new(cands: impl Iterator<Item = &'a Candidate>) -> Words<'a> {
+        let cands: Vec<_> = cands.collect();
+        let mut words: Vec<(WordId, usize)> = cands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cand)| match cand {
+                Candidate::Word { wid, .. } => Some((*wid, i)),
+                _ => None,
+            })
+            .collect();
+        words.sort_unstable();
+        let (wids, places) = words.into_iter().unzip();
+        Words {
+            cands,
+            places,
+            wids,
+        }
+    }
+
+    /// What each costs after `prev`.
+    fn costs_after(&self, decoder: &Decoder, prev: &Candidate) -> Vec<f64> {
+        let prev_wid = match prev {
+            Candidate::Word { wid, .. } => *wid,
+            _ => WordId(0),
+        };
+        let mut bigrams = vec![f64::NEG_INFINITY; self.cands.len()];
+        for (&place, bigram) in self
+            .places
+            .iter()
+            .zip(decoder.lm.bigrams(prev_wid, &self.wids))
+        {
+            bigrams[place] = bigram;
+        }
+        self.cands
+            .iter()
+            .zip(bigrams)
+            .map(|(cand, bigram)| match (prev, cand) {
+                // A character costs what the word before it does alone.
+                (Candidate::Word { wid, .. }, Candidate::None | Candidate::Grapheme(_)) => {
+                    decoder.cost_fun(prev, cand, decoder.lm.bigram(WordId(0), *wid))
+                }
+                _ => decoder.cost_fun(prev, cand, bigram),
+            })
+            .collect()
     }
 }
 
@@ -237,9 +295,11 @@ struct KEntry {
 /// Signal Processing, Albuquerque, NM, USA, 1990, pp. 81-84 vol.1, doi:
 /// 10.1109/ICASSP.1990.115542. keywords: {Natural languages;Acoustic
 /// beams;Speech},
-fn find_k_paths<F>(k: u8, lattice: &Lattice, cost_fn: F) -> Vec<Hypothesis>
+///
+/// `costs_after` gives what each edge from a position costs after a candidate.
+fn find_k_paths<F>(k: u8, lattice: &Lattice, costs_after: F) -> Vec<Hypothesis>
 where
-    F: Fn(&Candidate, &Candidate) -> f64,
+    F: Fn(&Candidate, usize) -> Vec<f64>,
 {
     let len = lattice.len;
     let keep = k as usize;
@@ -254,8 +314,8 @@ where
     for p in 0..len {
         let layer = std::mem::take(&mut layers[p]);
         for (prev, entries) in layer {
-            for e in &lattice.edges[p] {
-                let cost = cost_fn(&prev, &e.cand) - e.bonus;
+            for (e, cost) in lattice.edges[p].iter().zip(costs_after(&prev, p)) {
+                let cost = cost - e.bonus;
                 let keep_list = get_keep_list(&mut layers[e.end as usize], &e.cand);
                 for ent in &entries {
                     insert_keep_k(keep_list, ent.cost + cost, ent.tid, e, &mut trails, keep);
@@ -356,6 +416,16 @@ mod test {
         model::{Candidate, WordId},
     };
 
+    fn costs_after(
+        lattice: &Lattice,
+        cost: fn(&Candidate, &Candidate) -> f64,
+    ) -> impl Fn(&Candidate, usize) -> Vec<f64> {
+        move |prev, start| {
+            let edges = &lattice.edges[start];
+            edges.iter().map(|e| cost(prev, &e.cand)).collect()
+        }
+    }
+
     fn word(wid: u32) -> Candidate {
         Candidate::Word {
             wid: WordId(wid),
@@ -400,7 +470,7 @@ mod test {
                 candidates: vec![word(3),],
                 cost: 1.0
             }],
-            find_k_paths(1, &lattice, simple_cost)
+            find_k_paths(1, &lattice, costs_after(&lattice, simple_cost))
         );
     }
 
@@ -446,7 +516,7 @@ mod test {
                 candidates: vec![word(1), word(2),],
                 cost: 3.0
             }],
-            find_k_paths(1, &lattice, multiple_cost)
+            find_k_paths(1, &lattice, costs_after(&lattice, multiple_cost))
         );
     }
 
@@ -462,7 +532,7 @@ mod test {
                 candidates: vec![Candidate::None,],
                 cost: 0.0
             }],
-            find_k_paths(1, &lattice, |_, _| 1.0)
+            find_k_paths(1, &lattice, |_, _| vec![])
         );
     }
 }

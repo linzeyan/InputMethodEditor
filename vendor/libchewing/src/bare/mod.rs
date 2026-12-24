@@ -18,6 +18,13 @@ impl<R: Read> BareDecoder<R> {
     }
 }
 
+impl BareDecoder<&[u8]> {
+    /// How many bytes are left to decode.
+    pub(crate) fn remaining(&self) -> usize {
+        self.reader.len()
+    }
+}
+
 pub(crate) struct BareEncoder<W> {
     writer: W,
 }

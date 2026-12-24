@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 use crate::{
     dictionary::LookupStrategy,
@@ -70,47 +73,58 @@ impl CompositeDict {
             .into_iter()
             .map(|wid| (wid, f64::NEG_INFINITY, None))
             .collect();
+        // A fuzzy lookup finds thousands of words; each is boosted where it
+        // stands first.
+        let mut at: HashMap<WordId, usize> = HashMap::with_capacity(res.len());
+        for (i, cand) in res.iter().enumerate() {
+            at.entry(cand.0).or_insert(i);
+        }
         // rare boost
         for wid in self.inner.rare_dict.lookup(syllables, strategy) {
             const RARE_BOOST: i8 = -100;
-            if let Some(pos) = res.iter().position(|cand| cand.0 == wid) {
-                res[pos].2 = Some(RARE_BOOST);
-            } else {
-                res.push((wid, f64::NEG_INFINITY, Some(RARE_BOOST)));
+            match at.entry(wid) {
+                Entry::Occupied(pos) => res[*pos.get()].2 = Some(RARE_BOOST),
+                Entry::Vacant(pos) => {
+                    pos.insert(res.len());
+                    res.push((wid, f64::NEG_INFINITY, Some(RARE_BOOST)));
+                }
             }
         }
         // history boost
         for (wid, hist_prob) in self.inner.history_dict.unigram(syllables, strategy) {
-            if let Some(pos) = res.iter().position(|cand| cand.0 == wid) {
-                res[pos].1 = hist_prob;
-            } else {
-                res.push((wid, hist_prob, None));
+            match at.entry(wid) {
+                Entry::Occupied(pos) => res[*pos.get()].1 = hist_prob,
+                Entry::Vacant(pos) => {
+                    pos.insert(res.len());
+                    res.push((wid, hist_prob, None));
+                }
             }
         }
         // user boost
         for (wid, user_pref) in self.inner.user_dict.lookup(syllables, strategy) {
-            if let Some(pos) = res.iter().position(|w| w.0 == wid) {
-                res[pos].2 = Some(user_pref);
-            } else {
-                res.push((wid, f64::NEG_INFINITY, Some(user_pref)));
+            match at.entry(wid) {
+                Entry::Occupied(pos) => res[*pos.get()].2 = Some(user_pref),
+                Entry::Vacant(pos) => {
+                    pos.insert(res.len());
+                    res.push((wid, f64::NEG_INFINITY, Some(user_pref)));
+                }
             }
         }
         // Last, and only if not learned: a word the user typed keeps the place
         // that earned it.
         for (wid, boost) in self.inner.unihan_dict.lookup(syllables, strategy) {
-            if !res.iter().any(|cand| cand.0 == wid) {
+            if let Entry::Vacant(pos) = at.entry(wid) {
+                pos.insert(res.len());
                 res.push((wid, f64::NEG_INFINITY, Some(boost)));
             }
         }
         let preferred = self.inner.history_dict.preferred(syllables, strategy);
         // A fuzzy lookup can match several readings of a character: it is
         // then as likely as at the commonest of them.
-        let mut alone: Vec<(WordId, i8)> = vec![];
+        let mut alone: HashMap<WordId, i8> = HashMap::new();
         for (wid, penalty) in self.inner.polyphone_dict.lookup(syllables, strategy) {
-            match alone.iter_mut().find(|known| known.0 == wid) {
-                Some(known) => known.1 = known.1.max(penalty),
-                None => alone.push((wid, penalty)),
-            }
+            let known = alone.entry(wid).or_insert(penalty);
+            *known = penalty.max(*known);
         }
         res.into_iter()
             .map(|cand| Candidate::Word {
@@ -118,10 +132,7 @@ impl CompositeDict {
                 hist_prob: cand.1,
                 user_pref: cand.2,
                 preferred: preferred.contains(&cand.0),
-                alone: alone
-                    .iter()
-                    .find(|known| known.0 == cand.0)
-                    .map_or(0, |known| known.1),
+                alone: alone.get(&cand.0).copied().unwrap_or(0),
             })
             .collect()
     }

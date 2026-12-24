@@ -364,6 +364,9 @@ impl Syllable {
     // rather than ㄌㄧ (li); spell ri out if someone misses it.
     fn merge_fuzzy_sounds(mut self, sounds: u32) -> Syllable {
         use Bopomofo::*;
+        if sounds == 0 {
+            return self;
+        }
         let on = |pair| sounds & pair != 0;
         let initial = match self.initial() {
             Some(ZH) if on(FUZZY_Z_ZH) => Some(Z),

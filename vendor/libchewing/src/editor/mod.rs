@@ -6,9 +6,10 @@ use std::{
     fmt::Debug,
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
-    io::{BufReader, BufWriter},
+    io::Write,
     mem,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use bstr::ByteSlice;
@@ -150,6 +151,67 @@ pub enum EditorKeyBehavior {
 pub struct Editor {
     shared: SharedState,
     state: Box<dyn State>,
+    /// Keeps the dictionaries loaded for the next editor.
+    _static_data: Option<Arc<StaticData>>,
+}
+
+/// The dictionaries no one writes to.
+#[derive(Debug)]
+struct StaticData {
+    files: StaticFiles,
+    static_dict: StaticDict,
+    rare_dict: StaticDict,
+    string_table: StringTable,
+    lm: StaticLm,
+    unihan_dict: UserDict,
+    polyphone_dict: UserDict,
+}
+
+#[derive(Debug, PartialEq)]
+struct StaticFiles {
+    static_dict: PathBuf,
+    rare_dict: PathBuf,
+    static_words: PathBuf,
+    static_lm: PathBuf,
+    unihan_dict: Option<PathBuf>,
+    polyphone_dict: Option<PathBuf>,
+}
+
+impl StaticData {
+    /// The data an editor of this process still holds, or else loaded: a
+    /// program builds a new editor whenever it gets the focus.
+    fn load(files: StaticFiles) -> Result<Arc<StaticData>, NewEditorError> {
+        static LOADED: Mutex<Weak<StaticData>> = Mutex::new(Weak::new());
+        expect_error("Failed to load the dictionaries", || {
+            let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(data) = loaded.upgrade()
+                && data.files == files
+            {
+                return Ok(data);
+            }
+            let string_table = StringTable::open_bin(&files.static_words)?;
+            // Optional. UserDicts: only that holds words the string table
+            // lacks, and reads a rank for each word.
+            let user_dict = |path: &Option<PathBuf>| match path {
+                Some(path) => UserDict::open(path, string_table.clone()).unwrap_or_else(|err| {
+                    error!("{}", err.report());
+                    UserDict::new(string_table.clone())
+                }),
+                None => UserDict::new(string_table.clone()),
+            };
+            let data = Arc::new(StaticData {
+                static_dict: StaticDict::open(&files.static_dict)?,
+                rare_dict: StaticDict::open(&files.rare_dict)?,
+                lm: StaticLm::open(&files.static_lm, LoadMode::Lazy)?,
+                unihan_dict: user_dict(&files.unihan_dict),
+                polyphone_dict: user_dict(&files.polyphone_dict),
+                string_table,
+                files,
+            });
+            *loaded = Arc::downgrade(&data);
+            Ok(data)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -210,15 +272,15 @@ impl Editor {
                 .find_file("static_lm.bin")
                 .ok_or("Failed to find static_lm.bin file")?;
 
-            let static_dict = StaticDict::open(&static_dict_path)?;
-            let rare_dict = StaticDict::open(&rare_dict_path)?;
-            let string_table = StringTable::open_bin(&static_words_path)?;
-
-            let lm = StaticLm::from_reader(
-                BufReader::new(File::open(&static_lm_path)?),
-                // Lazy mode is too slow for now
-                LoadMode::Lazy,
-            )?;
+            let static_data = StaticData::load(StaticFiles {
+                static_dict: static_dict_path,
+                rare_dict: rare_dict_path,
+                static_words: static_words_path,
+                static_lm: static_lm_path,
+                unihan_dict: sp.find_file("unihan_dict.csv"),
+                polyphone_dict: sp.find_file("polyphone_dict.csv"),
+            })?;
+            let string_table = static_data.string_table.clone();
 
             if let Some(up) = sp.user_datadir() {
                 if should_migrate_from_v3(up) {
@@ -276,25 +338,13 @@ impl Editor {
                 None => HistoryDict::new(string_table.clone()),
             };
 
-            // Optional, and never written. UserDicts: only that holds words
-            // the string table lacks, and reads a rank for each word.
-            let read_only_dict = |name: &str| match sp.find_file(name) {
-                Some(path) => UserDict::open(&path, string_table.clone()).unwrap_or_else(|err| {
-                    error!("{}", err.report());
-                    UserDict::new(string_table.clone())
-                }),
-                None => UserDict::new(string_table.clone()),
-            };
-            let unihan_dict = read_only_dict("unihan_dict.csv");
-            let polyphone_dict = read_only_dict("polyphone_dict.csv");
-
             let composite_dict = CompositeDict::new(
-                static_dict,
-                rare_dict,
+                static_data.static_dict.clone(),
+                static_data.rare_dict.clone(),
                 hist_dict.clone(),
                 user_dict.clone(),
-                unihan_dict,
-                polyphone_dict,
+                static_data.unihan_dict.clone(),
+                static_data.polyphone_dict.clone(),
             );
 
             let word_lattice_builder = LatticeBuilder {
@@ -303,7 +353,7 @@ impl Editor {
             };
 
             let decoder = Decoder {
-                lm,
+                lm: static_data.lm.clone(),
                 hist: hist_dict.clone(),
                 lambda: Decoder::LAMBDA,
             };
@@ -323,7 +373,7 @@ impl Editor {
                 None => SymbolSelector::new(b"".as_slice())?,
             };
 
-            let editor = Editor::new(
+            let mut editor = Editor::new(
                 user_datadir,
                 conversion_engine,
                 string_table,
@@ -334,6 +384,7 @@ impl Editor {
                 abbrev,
                 sym_sel,
             );
+            editor._static_data = Some(static_data);
             Ok(editor)
         })
     }
@@ -372,6 +423,7 @@ impl Editor {
                 context_kept: false,
             },
             state: Box::new(Entering),
+            _static_data: None,
         }
     }
 
@@ -735,60 +787,59 @@ impl Editor {
     pub fn notification(&self) -> &str {
         &self.shared.notice_buffer
     }
+    /// Writes what was learned since the last flush.
     pub fn flush(&self) {
-        if let Some(ud) = self.shared.user_datadir.clone() {
-            let user_dict = self.shared.user_dict.clone();
-            let hist_dict = self.shared.hist_dict.clone();
+        let Some(dir) = &self.shared.user_datadir else {
+            return;
+        };
+        let (user_dict, hist_dict) = (&self.shared.user_dict, &self.shared.hist_dict);
+        let mut hasher = DefaultHasher::new();
 
-            let mut file_options = File::options();
-            file_options.create(true).write(true);
-
-            #[cfg(target_family = "unix")]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                file_options.mode(0o600);
+        1.hash(&mut hasher);
+        if user_dict.is_changed() {
+            let mut data = vec![];
+            let written = user_dict
+                .to_writer(&mut data)
+                .map_err(|err| err.to_string())
+                .and_then(|_| replace_file(&dir.join("user_dict.csv"), hasher.finish(), &data));
+            match written {
+                Ok(()) => user_dict.set_unchanged(),
+                Err(err) => error!("Unable to write user dict file: {err}"),
             }
-            let mut hasher = DefaultHasher::new();
+        }
 
-            1.hash(&mut hasher);
-            let user_dict_path = ud.join("user_dict.csv");
-            let temp_path = ud.join(format!("{:x}.tmp", hasher.finish()));
-            let temp_file = match file_options.open(&temp_path) {
-                Ok(f) => f,
-                Err(err) => {
-                    error!("Unable to open file: {err}");
-                    return;
-                }
-            };
-            if let Err(err) = user_dict.to_writer(BufWriter::new(temp_file)) {
-                error!("Unable to write user dict file: {err}");
-                return;
-            };
-            if let Err(err) = fs::rename(&temp_path, &user_dict_path) {
-                error!("Unable to write user dict file: {err}");
-                return;
-            };
-
-            2.hash(&mut hasher);
-            let hist_dict_path = ud.join("history_dict.bin");
-            let temp_path = ud.join(format!("{:x}.tmp", hasher.finish()));
-            let temp_file = match file_options.open(&temp_path) {
-                Ok(f) => f,
-                Err(err) => {
-                    error!("Unable to open file: {err}");
-                    return;
-                }
-            };
-            if let Err(err) = hist_dict.to_writer(BufWriter::new(temp_file)) {
-                error!("Unable to write user dict file: {err}");
-                return;
-            };
-            if let Err(err) = fs::rename(&temp_path, &hist_dict_path) {
-                error!("Unable to write user dict file: {err}");
-                return;
-            };
+        2.hash(&mut hasher);
+        if hist_dict.is_changed() {
+            let mut data = vec![];
+            let written = hist_dict
+                .to_writer(&mut data)
+                .map_err(|err| err.to_string())
+                .and_then(|_| replace_file(&dir.join("history_dict.bin"), hasher.finish(), &data));
+            match written {
+                Ok(()) => hist_dict.set_unchanged(),
+                Err(err) => error!("Unable to write history dict file: {err}"),
+            }
         }
     }
+}
+
+/// Writes `data` beside `path` first, so a program ending halfway leaves
+/// `path` as it was.
+fn replace_file(path: &Path, temp_name: u64, data: &[u8]) -> Result<(), String> {
+    let temp_path = path.with_file_name(format!("{temp_name:x}.tmp"));
+    let mut file_options = File::options();
+    file_options.create(true).write(true).truncate(true);
+
+    #[cfg(target_family = "unix")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file_options.mode(0o600);
+    }
+    file_options
+        .open(&temp_path)
+        .and_then(|mut file| file.write_all(data))
+        .and_then(|_| fs::rename(&temp_path, path))
+        .map_err(|err| err.to_string())
 }
 
 impl SharedState {
@@ -2094,6 +2145,11 @@ impl_context_error!(pub NewEditorError);
 mod tests {
     use super::BasicEditor;
     use super::{collect_new_phrases, picked_words};
+    use super::{StaticData, StaticFiles};
+    use std::{
+        hash::{DefaultHasher, Hash, Hasher},
+        sync::Arc,
+    };
     use crate::conversion::Selection;
     use crate::model::WordId;
     use crate::dictionary::LookupStrategy;
@@ -3282,5 +3338,89 @@ mod tests {
                 .build(),
         );
         assert_eq!(editor.display_commit(), "今天");
+    }
+
+    fn learned_editor(dir: &std::path::Path) -> super::Editor {
+        let st = StringTableBuilder::new().build();
+        let mut editor = EditorBuilder::new()
+            .string_table(st.clone())
+            .user_dict(UserDict::new(st))
+            .build();
+        editor.shared.user_datadir = Some(dir.to_path_buf());
+        let ce = syl![bpmf::C, bpmf::E, bpmf::TONE4];
+        let shi = syl![bpmf::SH, bpmf::TONE4];
+        editor.learn_phrase(&[ce, shi], "測試").unwrap();
+        editor
+    }
+
+    /// Every program types with its own copy: one that learned nothing since
+    /// must not put its copy over what another wrote.
+    #[test]
+    fn flush_leaves_alone_a_dictionary_with_nothing_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = learned_editor(dir.path());
+        let path = dir.path().join("user_dict.csv");
+        editor.flush();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("測試"));
+
+        std::fs::write(&path, "詞,ㄘˊ,0\n").unwrap();
+        editor.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "詞,ㄘˊ,0\n");
+
+        let ci = syl![bpmf::C, bpmf::TONE2];
+        editor.learn_phrase(&[ci], "詞").unwrap();
+        editor.flush();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("測試"));
+    }
+
+    /// A program killed while writing leaves its temporary file, which may be
+    /// longer than what comes next.
+    #[test]
+    fn flush_starts_over_a_temporary_file_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = learned_editor(dir.path());
+        let mut hasher = DefaultHasher::new();
+        1.hash(&mut hasher);
+        let temp = dir.path().join(format!("{:x}.tmp", hasher.finish()));
+        std::fs::write(&temp, "舊,ㄐㄧㄡˋ,0\n".repeat(100)).unwrap();
+        editor.flush();
+        let written = std::fs::read_to_string(dir.path().join("user_dict.csv")).unwrap();
+        assert!(written.contains("測試") && !written.contains("舊"), "{written}");
+        assert!(!temp.exists());
+    }
+
+    /// Each window that gets the focus builds an editor; loading the
+    /// dictionaries again took 160 ms of it.
+    #[test]
+    fn editors_of_a_program_share_the_dictionaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let create = |name: &str| std::fs::File::create(dir.path().join(name)).unwrap();
+        let mut words = StringTableBuilder::new();
+        words.insert("測");
+        words.to_writer(create("static_words.bin")).unwrap();
+        let mut dict = StaticDictBuilder::new();
+        dict.insert(&[syl![bpmf::C, bpmf::E, bpmf::TONE4]], WordId(0));
+        dict.to_writer(create("static_dict.bin")).unwrap();
+        dict.to_writer(create("rare_dict.bin")).unwrap();
+        let mut lm = StaticLmCompiler::new();
+        lm.reserve_unigrams(1);
+        lm.insert_unigram(WordId(0), -1.0);
+        lm.to_writer(create("static_lm.bin")).unwrap();
+
+        let files = |lm: &str| StaticFiles {
+            static_dict: dir.path().join("static_dict.bin"),
+            rare_dict: dir.path().join("rare_dict.bin"),
+            static_words: dir.path().join("static_words.bin"),
+            static_lm: dir.path().join(lm),
+            unihan_dict: None,
+            polyphone_dict: None,
+        };
+        let first = StaticData::load(files("static_lm.bin")).unwrap();
+        let second = StaticData::load(files("static_lm.bin")).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        lm.to_writer(create("other_lm.bin")).unwrap();
+        let other = StaticData::load(files("other_lm.bin")).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
     }
 }

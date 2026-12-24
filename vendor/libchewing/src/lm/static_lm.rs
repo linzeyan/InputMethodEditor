@@ -10,17 +10,17 @@
 
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{BufReader, Read, Write},
+    io::{Read, Write},
     ops::Neg,
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use scoped_error::{bail, expect_error, impl_context_error};
 
 use crate::{
     bare::{BareDecoder, BareEncoder},
+    blob::Blob,
     model::{WordId, WordOrig},
 };
 
@@ -87,13 +87,13 @@ pub struct StaticLm {
 #[derive(Debug)]
 struct StaticLmInner {
     /// Quantized unigram log-probabilities
-    unigrams: Box<[u8]>,
+    unigrams: Blob,
 
-    /// Cumulative entry counts: row_index[i+1] - row_index[i] = nnz in row i.
-    row_index: Box<[u32]>,
+    /// Cumulative entry counts as `u32`s: row_index[i+1] - row_index[i] = nnz in row i.
+    row_index: Blob,
 
     /// Quantized log-probabilities, one per entry.
-    values: Box<[u8]>,
+    values: Blob,
 
     /// Column storage - either decoded or raw varints depending on load mode.
     cols: ColStorage,
@@ -107,10 +107,10 @@ enum ColStorage {
 
     /// Raw LEB128 varint blob + byte offset table for per-row decoding.
     Varint {
-        /// Byte offsets into `col_deltas` for each row boundary.
-        row_byte_offsets: Box<[u32]>,
+        /// Byte offsets into `col_deltas` for each row boundary, as `u32`s.
+        row_byte_offsets: Blob,
         /// LEB128-encoded column deltas (first entry per row is absolute column).
-        col_deltas: Box<[u8]>,
+        col_deltas: Blob,
     },
 }
 
@@ -118,9 +118,9 @@ impl StaticLm {
     pub fn new() -> StaticLm {
         StaticLm {
             inner: Arc::new(StaticLmInner {
-                unigrams: Box::new([]),
-                row_index: Box::new([]),
-                values: Box::new([]),
+                unigrams: Blob::default(),
+                row_index: Blob::default(),
+                values: Blob::default(),
                 cols: ColStorage::Decoded(Box::new([])),
             }),
         }
@@ -128,8 +128,7 @@ impl StaticLm {
 
     pub fn open<P: AsRef<Path>>(path: P, mode: LoadMode) -> Result<StaticLm, StaticLmError> {
         expect_error("Failed to open static language model", || {
-            let reader = BufReader::new(File::open(path)?);
-            Ok(Self::from_reader(reader, mode)?)
+            Ok(Self::from_blob(Blob::open(path)?, mode)?)
         })
     }
 
@@ -138,7 +137,13 @@ impl StaticLm {
         R: Read,
     {
         expect_error("Failed to read static language model", || {
-            let mut decoder = BareDecoder::new(reader);
+            Ok(Self::from_blob(Blob::from_reader(reader)?, mode)?)
+        })
+    }
+
+    fn from_blob(blob: Blob, mode: LoadMode) -> Result<StaticLm, StaticLmError> {
+        expect_error("Failed to parse static language model", || {
+            let mut decoder = BareDecoder::new(&*blob);
 
             let magic = decoder.read_data_exact(4)?;
             if magic != b"CHLM" {
@@ -162,25 +167,12 @@ impl StaticLm {
                 let _data = decoder.skip_data()?;
             }
 
-            let unigrams: Box<[u8]> = decoder
-                .read_data_exact(num_unigrams as usize)?
-                .into_boxed_slice();
-
-            let row_index: Box<[u32]> = decoder
-                .read_list_u32_exact((num_rows + 1) as usize)?
-                .into_boxed_slice();
-
-            let row_byte_offsets: Box<[u32]> = decoder
-                .read_list_u32_exact((num_rows + 1) as usize)?
-                .into_boxed_slice();
-
-            let col_deltas = decoder
-                .read_data_exact(col_deltas_len as usize)?
-                .into_boxed_slice();
-
-            let values = decoder
-                .read_data_exact(num_values as usize)?
-                .into_boxed_slice();
+            let row_table_len = (num_rows as usize + 1) * size_of::<u32>();
+            let unigrams = blob.take(&mut decoder, num_unigrams as usize)?;
+            let row_index = blob.take(&mut decoder, row_table_len)?;
+            let row_byte_offsets = blob.take(&mut decoder, row_table_len)?;
+            let col_deltas = blob.take(&mut decoder, col_deltas_len as usize)?;
+            let values = blob.take(&mut decoder, num_values as usize)?;
 
             // Build column storage based on load mode
             let cols = match mode {
@@ -217,7 +209,13 @@ impl StaticLm {
             ColStorage::Varint {
                 row_byte_offsets,
                 col_deltas,
-            } => self.get_lazy(row, col, row_byte_offsets, col_deltas),
+            } => {
+                let mut value = None;
+                self.get_lazy(row, [col].into_iter(), row_byte_offsets, col_deltas, |_, v| {
+                    value = Some(v)
+                });
+                value
+            }
         }
     }
 
@@ -246,10 +244,32 @@ impl StaticLm {
         self.get(wid1.0, wid2.0).unwrap_or(f64::NEG_INFINITY)
     }
 
+    /// [`bigram`](Self::bigram) of `wid1` and each of `words`, which are in
+    /// ascending order.
+    pub(crate) fn bigrams(&self, wid1: WordId, words: &[WordId]) -> Vec<f64> {
+        let ColStorage::Varint {
+            row_byte_offsets,
+            col_deltas,
+        } = &self.inner.cols
+        else {
+            return words.iter().map(|&wid2| self.bigram(wid1, wid2)).collect();
+        };
+        let mut values = vec![f64::NEG_INFINITY; words.len()];
+        // Words of the user's come after every static one.
+        let known = words.partition_point(|wid| !matches!(wid.orig(), WordOrig::User));
+        if !matches!(wid1.orig(), WordOrig::User) && known > 0 {
+            let cols = words[..known].iter().map(|wid| wid.0);
+            self.get_lazy(wid1.0, cols, row_byte_offsets, col_deltas, |i, value| {
+                values[i] = value
+            });
+        }
+        values
+    }
+
     /// Eager lookup: binary search on decoded `&[u32]` columns.
     fn get_eager(&self, row: u32, col: u32, decoded: &[u32]) -> Option<f64> {
-        let row_start = *self.inner.row_index.get(row as usize)? as usize;
-        let row_end = *self.inner.row_index.get(row as usize + 1)? as usize;
+        let row_start = self.inner.row_index.u32_at(row as usize)? as usize;
+        let row_end = self.inner.row_index.u32_at(row as usize + 1)? as usize;
 
         let cols = &decoded[row_start..row_end];
         let vals = &self.inner.values[row_start..row_end];
@@ -260,44 +280,42 @@ impl StaticLm {
             .map(|q| unquantize_log_prob(q))
     }
 
-    /// Lazy lookup: decode varints sequentially within the row.
+    /// Lazy lookup: decode varints sequentially within the row, for `cols` in
+    /// ascending order all in one pass.
     fn get_lazy(
         &self,
         row: u32,
-        col: u32,
-        row_byte_offsets: &[u32],
+        cols: impl Iterator<Item = u32>,
+        row_byte_offsets: &Blob,
         col_deltas: &[u8],
-    ) -> Option<f64> {
-        let entry_start = *self.inner.row_index.get(row as usize)? as usize;
-        let entry_end = *self.inner.row_index.get(row as usize + 1)? as usize;
-        if entry_start == entry_end {
-            return None;
-        }
+        mut found: impl FnMut(usize, f64),
+    ) -> Option<()> {
+        let row = row as usize;
+        let entries =
+            self.inner.row_index.u32_at(row)? as usize..self.inner.row_index.u32_at(row + 1)? as usize;
+        let values = self.inner.values.get(entries)?;
+        let bytes =
+            row_byte_offsets.u32_at(row)? as usize..row_byte_offsets.u32_at(row + 1)? as usize;
+        let deltas = col_deltas.get(bytes)?;
 
-        let byte_start = *row_byte_offsets.get(row as usize)? as usize;
-        let byte_end = *row_byte_offsets.get(row as usize + 1)? as usize;
-
-        let mut offset = byte_start;
+        let mut cols = cols.enumerate().peekable();
+        let mut offset = 0;
         let mut abs_col: u32 = 0;
-        let mut entry_idx = entry_start;
-
-        while offset < byte_end && entry_idx < entry_end {
-            let (delta, consumed) = decode_varint(col_deltas, offset);
+        for &value in values {
+            if offset >= deltas.len() {
+                break;
+            }
+            let (delta, consumed) = decode_varint(deltas, offset);
             abs_col = abs_col.wrapping_add(delta);
             offset += consumed;
-
-            if abs_col == col {
-                return Some(unquantize_log_prob(self.inner.values[entry_idx]));
+            while cols.next_if(|&(_, col)| col < abs_col).is_some() {}
+            while let Some((i, _)) = cols.next_if(|&(_, col)| col == abs_col) {
+                found(i, unquantize_log_prob(value));
             }
             // Since columns are sorted, we can stop early
-            if abs_col > col {
-                return None;
-            }
-
-            entry_idx += 1;
+            cols.peek()?;
         }
-
-        None
+        Some(())
     }
 }
 
@@ -306,8 +324,8 @@ impl StaticLm {
 /// Uses `row_byte_offsets` to detect row boundaries (where the delta
 /// accumulator resets) and `row_index` to know how many entries each row has.
 fn decode_all_columns(
-    row_index: &[u32],
-    row_byte_offsets: &[u32],
+    row_index: &Blob,
+    row_byte_offsets: &Blob,
     col_deltas: &[u8],
     num_rows: u32,
     num_values: u64,
@@ -315,11 +333,12 @@ fn decode_all_columns(
     let mut result: Vec<u32> = Vec::with_capacity(num_values as usize);
     let mut byte_pos: usize = 0;
 
+    let at = |table: &Blob, i| table.u32_at(i).expect("as long as num_rows says") as usize;
     for row in 0..num_rows as usize {
-        let entry_start = row_index[row] as usize;
-        let entry_end = row_index[row + 1] as usize;
-        let row_byte_start = row_byte_offsets[row] as usize;
-        let row_byte_end = row_byte_offsets[row + 1] as usize;
+        let entry_start = at(row_index, row);
+        let entry_end = at(row_index, row + 1);
+        let row_byte_start = at(row_byte_offsets, row);
+        let row_byte_end = at(row_byte_offsets, row + 1);
 
         debug_assert_eq!(byte_pos, row_byte_start);
 
@@ -499,8 +518,13 @@ fn quantize_log_prob(log10prob: f64) -> u8 {
 }
 
 fn unquantize_log_prob(quantum: u8) -> f64 {
-    let loglog = (quantum as f64) / 255.0 * (MAX_LOGLOG - MIN_LOGLOG) + MIN_LOGLOG;
-    10.0_f64.powf(loglog).neg()
+    static LOG_PROBS: LazyLock<[f64; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|quantum| {
+            let loglog = (quantum as f64) / 255.0 * (MAX_LOGLOG - MIN_LOGLOG) + MIN_LOGLOG;
+            10.0_f64.powf(loglog).neg()
+        })
+    });
+    LOG_PROBS[quantum as usize]
 }
 
 impl_context_error!(pub StaticLmError);
@@ -761,6 +785,23 @@ mod test {
             assert!(lm.get(1, 1000).is_some(), "mode {:?}", mode);
             assert!(lm.get(1, 1998).is_some(), "mode {:?}", mode);
             assert!(lm.get(1, 1001).is_none(), "mode {:?}", mode);
+        }
+    }
+
+    /// Candidates are scored a whole row at a time; each must cost what it
+    /// did looked up alone, or the conversion changes.
+    #[test]
+    fn bigrams_of_a_row_are_those_of_each_word() {
+        let user_word = WordId(WordId::MIN_USER);
+        let words = [0, 1, 1, 2, 3, 9].map(WordId);
+        let words = [words.as_slice(), &[user_word]].concat();
+        for mode in [LoadMode::Lazy, LoadMode::Eager] {
+            let lm = roundtrip(mode);
+            for wid1 in [0, 1, 2, 3, 9].map(WordId).into_iter().chain([user_word]) {
+                let each: Vec<f64> = words.iter().map(|&wid2| lm.bigram(wid1, wid2)).collect();
+                assert_eq!(each, lm.bigrams(wid1, &words), "{wid1:?}");
+            }
+            assert!(lm.bigrams(WordId(3), &words)[1].is_finite());
         }
     }
 }

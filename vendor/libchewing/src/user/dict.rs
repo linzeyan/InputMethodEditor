@@ -31,6 +31,8 @@ pub struct UserDict {
 struct UserDictInner {
     string_table: StringTable,
     records: BTreeMap<SyllableVec, Vec<UserDictEntry>>,
+    /// Holds something the file does not.
+    changed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +51,7 @@ impl UserDict {
             inner: Arc::new(RwLock::new(UserDictInner {
                 string_table,
                 records: BTreeMap::new(),
+                changed: false,
             })),
         }
     }
@@ -106,6 +109,7 @@ impl UserDict {
                 inner: Arc::new(RwLock::new(UserDictInner {
                     string_table,
                     records,
+                    changed: false,
                 })),
             })
         })
@@ -135,6 +139,14 @@ impl UserDict {
             Ok(())
         })
     }
+    pub(crate) fn is_changed(&self) -> bool {
+        let lock = self.inner.read();
+        lock.expect("Unable to acquire UserDict reader lock").changed
+    }
+    pub(crate) fn set_unchanged(&self) {
+        let lock = self.inner.write();
+        lock.expect("Unable to acquire UserDict writer lock").changed = false;
+    }
     pub fn get_text(&self, wid: WordId) -> Option<String> {
         let lock = self
             .inner
@@ -148,6 +160,7 @@ impl UserDict {
             .write()
             .expect("Unable to acquire UserDict writer lock");
         let wid = lock.string_table.intern(word);
+        lock.changed = true;
         log::debug!("intern {} => {}", word, wid);
         let word_entries = lock.records.entry(syllables.into()).or_default();
         if word_entries.iter().find(|e| e.wid == wid).is_none() {
@@ -160,6 +173,7 @@ impl UserDict {
             .write()
             .expect("Unable to acquire UserDict writer lock");
         let wid = lock.string_table.intern(word);
+        lock.changed = true;
         let word_entries = lock.records.entry(syllables.into()).or_default();
         if let Some(pos) = word_entries.iter().position(|e| e.wid == wid) {
             word_entries[pos].boost = (word_entries[pos].boost + 100).clamp(Self::MIN, Self::MAX);
@@ -173,6 +187,7 @@ impl UserDict {
             .write()
             .expect("Unable to acquire UserDict writer lock");
         let wid = lock.string_table.intern(word);
+        lock.changed = true;
         let word_entries = lock.records.entry(syllables.into()).or_default();
         if let Some(pos) = word_entries.iter().position(|e| e.wid == wid) {
             word_entries[pos].boost = (word_entries[pos].boost - 10).clamp(Self::MIN, Self::MAX);
@@ -186,6 +201,7 @@ impl UserDict {
             .write()
             .expect("Unable to acquire UserDict writer lock");
         let wid = lock.string_table.intern(word);
+        lock.changed = true;
         let word_entries = lock.records.entry(syllables.into()).or_default();
         if let Some(pos) = word_entries.iter().position(|e| e.wid == wid) {
             word_entries.remove(pos);

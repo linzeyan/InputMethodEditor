@@ -94,14 +94,16 @@ impl<R: Read> BareDecoder<R> {
             Ok(buf)
         })
     }
-    pub(crate) fn read_list_u32_exact(&mut self, count: usize) -> Result<Vec<u32>, BareError> {
-        expect_error("Failed to decode typed data from buffer", || {
-            let mut raw = vec![0u8; count * size_of::<u32>()];
-            self.reader.read_exact(&mut raw)?;
-            Ok(raw
-                .chunks_exact(size_of::<u32>())
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect())
+}
+
+impl BareDecoder<&[u8]> {
+    pub(crate) fn skip_exact(&mut self, len: usize) -> Result<(), BareError> {
+        expect_error("Failed to skip data[length] in buffer", || {
+            self.reader = self
+                .reader
+                .get(len..)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            Ok(())
         })
     }
 }

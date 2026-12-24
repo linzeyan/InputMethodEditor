@@ -700,6 +700,7 @@ dependencies = [
  "bstr",
  "der",
  "log",
+ "memmap2",
  "scoped-error",
  "tempfile",
 ]

@@ -2,8 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    fs::File,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, Write},
     num::NonZeroU32,
     path::Path,
     sync::Arc,
@@ -13,6 +12,7 @@ use scoped_error::{bail, expect_error, impl_context_error};
 
 use crate::{
     bare::{BareDecoder, BareEncoder},
+    blob::Blob,
     dictionary::LookupStrategy,
     model::WordId,
     zhuyin::Syllable,
@@ -31,8 +31,8 @@ pub struct StaticDict {
 
 #[derive(Debug)]
 struct StaticDictInner {
-    index: Box<[u8]>,
-    words: Box<[u8]>,
+    index: Blob,
+    words: Blob,
 }
 
 macro_rules! bail_if_oob {
@@ -106,22 +106,27 @@ impl StaticDict {
     pub fn new() -> StaticDict {
         StaticDict {
             inner: Arc::new(StaticDictInner {
-                index: Box::new([]),
-                words: Box::new([]),
+                index: Blob::default(),
+                words: Blob::default(),
             }),
         }
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<StaticDict, StaticDictError> {
         expect_error("Failed to open static dictionary", || {
-            let reader = BufReader::new(File::open(path)?);
-            Ok(Self::from_reader(reader)?)
+            Ok(Self::from_blob(Blob::open(path)?)?)
         })
     }
 
     pub fn from_reader<R: BufRead>(reader: R) -> Result<StaticDict, StaticDictError> {
         expect_error("Failed to read static dictionary", || {
-            let mut decoder = BareDecoder::new(reader);
+            Ok(Self::from_blob(Blob::from_reader(reader)?)?)
+        })
+    }
+
+    fn from_blob(blob: Blob) -> Result<StaticDict, StaticDictError> {
+        expect_error("Failed to parse static dictionary", || {
+            let mut decoder = BareDecoder::new(&*blob);
             let magic = decoder.read_data_exact(4)?;
             if magic != b"CHSD" {
                 bail!("Invalid file header");
@@ -136,8 +141,10 @@ impl StaticDict {
                 let _tag = decoder.read_u32()?;
                 let _data = decoder.skip_data()?;
             }
-            let index = decoder.read_data()?.into_boxed_slice();
-            let words = decoder.read_data()?.into_boxed_slice();
+            let index_len = decoder.read_uint()? as usize;
+            let index = blob.take(&mut decoder, index_len)?;
+            let words_len = decoder.read_uint()? as usize;
+            let words = blob.take(&mut decoder, words_len)?;
             Ok(StaticDict {
                 inner: Arc::new(StaticDictInner { index, words }),
             })
@@ -146,8 +153,8 @@ impl StaticDict {
 
     /// Every word, with each run of syllables it is spelled with.
     pub fn entries(&self) -> Vec<(Vec<Syllable>, WordId)> {
-        let dict = self.inner.index.as_ref();
-        let data = self.inner.words.as_ref();
+        let dict = &*self.inner.index;
+        let data = &*self.inner.words;
         let mut result = vec![];
         bail_if_oob!(0, TrieNodeView::SIZE, dict.len());
         let mut pending = vec![(TrieNodeView(&dict[..TrieNodeView::SIZE]), vec![])];
@@ -178,7 +185,7 @@ impl StaticDict {
     }
 
     pub(crate) fn lookup(&self, syllables: &[Syllable], strategy: LookupStrategy) -> Vec<WordId> {
-        self.lookup_readings(syllables, strategy)
+        self.search(syllables, strategy, (), |_, _| ())
             .into_iter()
             .map(|(_, wid)| wid)
             .collect()
@@ -191,8 +198,24 @@ impl StaticDict {
         syllables: &[Syllable],
         strategy: LookupStrategy,
     ) -> Vec<(Vec<Syllable>, WordId)> {
-        let dict = self.inner.index.as_ref();
-        let data = self.inner.words.as_ref();
+        self.search(syllables, strategy, vec![], |path, syllable| {
+            let mut path = path.clone();
+            path.push(syllable);
+            path
+        })
+    }
+
+    /// The words `syllables` can mean, each with what `extend` made of
+    /// `root_path` and the syllables on the way to it.
+    fn search<P: Clone>(
+        &self,
+        syllables: &[Syllable],
+        strategy: LookupStrategy,
+        root_path: P,
+        extend: impl Fn(&P, Syllable) -> P,
+    ) -> Vec<(P, WordId)> {
+        let dict = &*self.inner.index;
+        let data = &*self.inner.words;
 
         bail_if_oob!(0, TrieNodeView::SIZE, dict.len());
         let root = TrieNodeView(&dict[..TrieNodeView::SIZE]);
@@ -217,8 +240,8 @@ impl StaticDict {
         };
 
         // Perform a BFS search to find all leaf nodes
-        let mut threads: VecDeque<(TrieNodeView<'_>, Vec<Syllable>)> = VecDeque::new();
-        threads.push_back((root, vec![]));
+        let mut threads: VecDeque<(TrieNodeView<'_>, P)> = VecDeque::new();
+        threads.push_back((root, root_path));
         for syl in syllables {
             debug_assert!(syl.to_u16() != 0);
             for _ in 0..threads.len() {
@@ -231,9 +254,7 @@ impl StaticDict {
                     if search_predicate(n.syllable(), syl)
                         && let Ok(syllable) = Syllable::try_from(n.syllable())
                     {
-                        let mut path = path.clone();
-                        path.push(syllable);
-                        threads.push_back((n, path));
+                        threads.push_back((n, extend(&path, syllable)));
                     }
                 }
             }

@@ -11,6 +11,7 @@ use scoped_error::{bail, expect_error, impl_context_error};
 
 use crate::{
     bare::{BareDecoder, BareEncoder},
+    blob::Blob,
     model::{WordId, WordOrig},
 };
 
@@ -23,13 +24,25 @@ pub struct StringTable {
 
 struct StringTableInnerRo {
     chd: Chd,
-    buffer: Box<str>,
+    /// The words, one a line; checked to be UTF-8.
+    buffer: Blob,
     offset: Box<[u32]>,
 }
 
 struct StringTableInnerMut {
     vec: Vec<String>,
     map: BTreeMap<String, u32>,
+}
+
+impl StringTableInnerRo {
+    fn get(&self, index: usize) -> Option<&str> {
+        let start = *self.offset.get(index)? as usize;
+        let end = self
+            .offset
+            .get(index + 1)
+            .map_or(self.buffer.len(), |o| *o as usize);
+        str::from_utf8(self.buffer[start..end].trim_ascii_end()).ok()
+    }
 }
 
 impl Debug for StringTable {
@@ -48,7 +61,7 @@ impl Debug for StringTable {
         }
         let ro = self.inner_ro.as_ref();
         let end = ro.buffer.len().min(100);
-        let buffer_prefix = format!("{}...", &ro.buffer[..end]);
+        let buffer_prefix = format!("{}...", String::from_utf8_lossy(&ro.buffer[..end]));
         f.debug_struct("StringTable")
             .field("buffer", &buffer_prefix)
             .field("offset", &IntList(&ro.offset))
@@ -62,7 +75,7 @@ impl StringTable {
         StringTable {
             inner_ro: Arc::new(StringTableInnerRo {
                 chd: Chd::new(),
-                buffer: String::new().into_boxed_str(),
+                buffer: Blob::default(),
                 offset: vec![].into_boxed_slice(),
             }),
             inner_mut: Arc::new(RwLock::new(StringTableInnerMut {
@@ -74,7 +87,7 @@ impl StringTable {
     /// Reads strings from a binary string table file and constructs a StringTable
     pub fn open_bin<P: AsRef<Path>>(path: P) -> Result<StringTable, StringTableError> {
         expect_error("Failed to open string table", || {
-            Ok(Self::from_reader(BufReader::new(File::open(path)?))?)
+            Ok(Self::from_blob(Blob::open(path)?)?)
         })
     }
     /// Reads strings from a txt file and constructs a StringTable
@@ -95,7 +108,12 @@ impl StringTable {
         T: Read,
     {
         expect_error("Failed to read string table", || {
-            let mut decoder = BareDecoder::new(reader);
+            Ok(Self::from_blob(Blob::from_reader(reader)?)?)
+        })
+    }
+    fn from_blob(blob: Blob) -> Result<StringTable, StringTableError> {
+        expect_error("Failed to parse string table", || {
+            let mut decoder = BareDecoder::new(&*blob);
             let magic = decoder.read_data_exact(4)?;
             if magic != b"CHSW" {
                 bail!("Invalid file header");
@@ -124,12 +142,12 @@ impl StringTable {
                 displacements,
                 seed,
             };
-            let raw_buffer = decoder.read_data()?;
-            let buffer = String::from_utf8(raw_buffer)?;
-            let buffer = buffer.into_boxed_str();
-            let bob = buffer.as_ptr() as usize;
-            let mut offset = vec![];
-            for line in buffer.lines() {
+            let buffer_len = decoder.read_uint()? as usize;
+            let buffer = blob.take(&mut decoder, buffer_len)?;
+            let text = str::from_utf8(&buffer)?;
+            let bob = text.as_ptr() as usize;
+            let mut offset = Vec::with_capacity(num_keys);
+            for line in text.lines() {
                 offset.push((line.as_ptr() as usize - bob) as u32);
             }
             let offset = offset.into_boxed_slice();
@@ -167,9 +185,7 @@ impl StringTable {
         let ro = self.inner_ro.as_ref();
         if !ro.chd.is_empty() {
             let pos = ro.chd.lookup(word);
-            if let Some(w) = self.get_text(WordId(pos as u32))
-                && w == word
-            {
+            if ro.get(pos) == Some(word) {
                 return Some(WordId(pos as u32));
             }
         }
@@ -180,16 +196,7 @@ impl StringTable {
     pub fn get_text(&self, wid: WordId) -> Option<String> {
         match wid.orig() {
             WordOrig::Static => {
-                let ro = self.inner_ro.as_ref();
-                let offset = ro.offset.get(wid.0 as usize).map(|o| *o as usize)?;
-                let offset_1 = ro
-                    .offset
-                    .get(wid.0 as usize + 1)
-                    .map(|o| *o as usize)
-                    .unwrap_or(ro.buffer.len());
-                let s = offset;
-                let e = offset_1;
-                Some(ro.buffer[s..e].trim_ascii_end().to_owned())
+                self.inner_ro.get(wid.0 as usize).map(str::to_owned)
             }
             WordOrig::User => {
                 let lock = self.inner_mut.read().expect("StringTable lock posioned");
