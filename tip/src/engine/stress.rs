@@ -12,7 +12,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_OEM_3, VK_RETURN, VK_RIGHT, VK_SPACE,
+};
 use windows::Win32::UI::TextServices::CLSID_TF_ThreadMgr;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
@@ -29,6 +31,7 @@ const KEYS: &str =
 struct Document {
     thread_mgr: ITfThreadMgr,
     composing: bool,
+    preedit: String,
 }
 
 impl Frontend for Document {
@@ -63,6 +66,7 @@ impl Frontend for Document {
         _cursor: usize,
     ) -> Result<()> {
         self.composing = !preedit.is_empty();
+        self.preedit = preedit;
         Ok(())
     }
     fn end_composition(&mut self) -> Result<()> {
@@ -212,6 +216,7 @@ fn start_document() -> Document {
         Document {
             thread_mgr: CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).unwrap(),
             composing: false,
+            preedit: String::new(),
         }
     }
 }
@@ -238,6 +243,50 @@ fn regression_fb20261224a_a_message_closes_the_one_before() {
     };
     let one = show(1);
     assert_eq!(show(10), one, "windows still open");
+}
+
+/// With the candidate list open, a setting another program saved made Enter
+/// fail rather than pick, and what was being typed was lost.
+#[test]
+#[ignore = "needs a Windows desktop and IME_STRESS"]
+fn regression_fb20261224b_enter_picks_after_a_setting_changed() {
+    let mut ui = start_document();
+    let mut engine = Engine::new(&mut ui).unwrap();
+    for key in [vk('s'), vk('u'), vk('3'), VK_DOWN.0, VK_RIGHT.0] {
+        press(&mut engine, &mut ui, key);
+    }
+    let picked = engine.candidate_list.as_ref().unwrap().current_sel();
+    assert_eq!(picked, 1);
+    let candidates = engine.chewing_editor.paginated_candidates().unwrap();
+    let candidate = candidates[engine.candidate_indices[picked]].clone();
+    assert_ne!(ui.preedit, candidate);
+
+    let mut cfg = Config::default();
+    cfg.chewing_tsf.cand_per_page = 5;
+    cfg.save_reg();
+    press(&mut engine, &mut ui, VK_RETURN.0);
+    assert_eq!(ui.preedit, candidate);
+    assert!(engine.candidate_list.is_none());
+
+    press(&mut engine, &mut ui, VK_RETURN.0);
+    press(&mut engine, &mut ui, vk('s'));
+    let options = engine.chewing_editor.editor_options();
+    assert_eq!(options.candidates_per_page, 5, "the setting never came in");
+}
+
+/// A program getting the focus back gets a new editor. The symbol table left
+/// open belonged to the old one: it stayed up, and Enter in it failed.
+#[test]
+#[ignore = "needs a Windows desktop and IME_STRESS"]
+fn regression_fb20261224c_the_list_closes_with_its_editor() {
+    let mut ui = start_document();
+    let mut engine = Engine::new(&mut ui).unwrap();
+    press(&mut engine, &mut ui, VK_OEM_3.0);
+    assert!(engine.candidate_list.is_some());
+
+    engine.apply_runtime_config(&ui).unwrap();
+    press(&mut engine, &mut ui, VK_RETURN.0);
+    assert!(engine.candidate_list.is_none());
 }
 
 #[test]

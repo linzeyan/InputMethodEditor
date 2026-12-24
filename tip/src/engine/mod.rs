@@ -309,9 +309,11 @@ impl Engine {
         }
         // Ok(handled?.parameters.as_bool().unwrap_or_default())
         //
-        // Step 1. apply any config changes
+        // Step 1. apply any config changes, once nothing is being typed
         //
-        if let Err(error) = self.apply_config_if_changed(ui) {
+        if !self.is_composing(ui.has_composition())
+            && let Err(error) = self.apply_config_if_changed(ui)
+        {
             error!("unable to load config: {error:#}");
         }
         // The CapsLock apply_app_mode pressed may have come while no document
@@ -1577,6 +1579,7 @@ impl Engine {
 
     /// Applys config changes that should be effective at runtime
     pub(crate) fn apply_runtime_config(&mut self, ui: &impl Frontend) -> Result<()> {
+        self.hide_candidates();
         self.chewing_editor = Self::build_editor_from_cfg(&self.cfg.chewing_tsf)?;
         self.apply_character_form();
         self.phrases = load_phrases();
