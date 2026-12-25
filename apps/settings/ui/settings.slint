@@ -1118,6 +1118,13 @@ export component SettingsWindow inherits Window {
                                     root.open-url(url);
                                 }
                             }
+
+                            Paragraph {
+                                text: @markdown("[贊助開發](https://linzeyan.github.io/zh-tw/support/)：完全自願，不會解鎖任何功能");
+                                link-clicked(url) => {
+                                    root.open-url(url);
+                                }
+                            }
                         }
                     }
 
